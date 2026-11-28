@@ -295,6 +295,18 @@ namespace
 		for (int i = 0; i < MBUTTON_COUNT; i++) { setMouse(MouseButton(i), false); }
 	}
 
+	// The Tab5 draws its touch gamepad in a mission and hides it in the menus,
+	// where touch is the mouse. (The box's HAL has no touch controls.)
+	template <typename Emu>
+	void setTouchPointerOnly(Emu& emu, bool pointerOnly)
+	{
+		if constexpr (requires { emu.touch_controls_mode(); })
+		{
+			using Mode = decltype(emu.touch_controls_mode());
+			emu.set_touch_controls_mode(pointerOnly ? Mode::POINTER : Mode::GAMEPAD);
+		}
+	}
+
 	void updateInput(bool menuMode)
 	{
 		static auto& box = BoxEmu::get();
@@ -302,6 +314,7 @@ namespace
 		// in the menus touch is the mouse, not the touch gamepad
 		if (menuMode) { state.buttons &= ~box.touch_gamepad_state().buttons; }
 
+		setTouchPointerOnly(box, menuMode);
 		if (menuMode != s_wasMenuMode)
 		{
 			releaseAll();
