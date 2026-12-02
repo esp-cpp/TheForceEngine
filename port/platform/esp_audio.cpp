@@ -7,6 +7,8 @@
 //
 // A dedicated FreeRTOS task (core 1) mixes the two into 16-bit stereo chunks and
 // pushes them to the BoxEmu I2S output at a fixed cadence.
+#include <esp_heap_caps.h>
+#include <sdkconfig.h>
 #include <TFE_Audio/audioSystem.h>
 #include <TFE_Audio/midiPlayer.h>
 #include <TFE_System/system.h>
@@ -199,6 +201,10 @@ namespace TFE_Audio
 					.stack_size_bytes = 6 * 1024,
 					.priority = 10,
 					.core_id = 1,
+#if CONFIG_IDF_TARGET_ESP32P4
+					// PSRAM: see TFE_THREAD_STACK_CAPS (esp_thread.cpp)
+					.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+#endif
 				}
 			});
 		s_task->start();
