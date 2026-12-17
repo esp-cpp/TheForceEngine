@@ -22,4 +22,8 @@ void pause_darkforces_tasks();
 void resume_darkforces_tasks();
 void load_darkforces(std::string_view save_path, int save_slot);
 void save_darkforces(std::string_view save_path, int save_slot);
+/// The state ops with their result (the load is done at the next
+/// run_darkforces_rom(); both need a mission running)
+bool darkforces_save_state(std::string_view path);
+bool darkforces_load_state(std::string_view path);
 std::span<uint8_t> get_darkforces_video_buffer();
