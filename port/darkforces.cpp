@@ -33,7 +33,9 @@
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <esp_rom_sys.h>
+#if !defined(EMU_SDK_CORE_BUILD)
 #include <esp_debug_helpers.h>
+#endif
 #if CONFIG_HEAP_TRACING_STANDALONE
 #include <esp_heap_trace.h>
 #endif
@@ -431,13 +433,17 @@ namespace
 	volatile int64_t s_lastProgressUs = 0;
 	const char* volatile s_progressStage = "idle";
 	volatile bool s_hangDetectorEnabled = false;
-	esp_timer_handle_t s_hangTimer = nullptr;
 
 	void progress(const char* stage)
 	{
 		s_progressStage = stage;
 		s_lastProgressUs = esp_timer_get_time();
 	}
+
+#if !defined(EMU_SDK_CORE_BUILD)
+	// (an emulator-SDK core has no esp_timer callbacks, task list or backtraces:
+	// the firmware's own crash handling covers it)
+	esp_timer_handle_t s_hangTimer = nullptr;
 
 	// Runs in the esp_timer task: keep the stack use minimal (no fmt).
 	void hangCheck(void*)
@@ -478,8 +484,11 @@ namespace
 		s_lastProgressUs = esp_timer_get_time();	// report again in 8s if still stuck.
 	}
 
+#endif
+
 	void startHangDetector()
 	{
+#if !defined(EMU_SDK_CORE_BUILD)
 		if (!s_hangTimer)
 		{
 			esp_timer_create_args_t args = {};
@@ -488,18 +497,21 @@ namespace
 			esp_timer_create(&args, &s_hangTimer);
 			esp_timer_start_periodic(s_hangTimer, 2000000);
 		}
+#endif
 		progress("start");
 		s_hangDetectorEnabled = true;
 	}
 
 	void stopHangDetector()
 	{
+#if !defined(EMU_SDK_CORE_BUILD)
 		if (s_hangTimer)
 		{
 			esp_timer_stop(s_hangTimer);
 			esp_timer_delete(s_hangTimer);
 			s_hangTimer = nullptr;
 		}
+#endif
 		s_lastProgressUs = 0;
 		s_hangDetectorEnabled = false;
 	}
@@ -880,6 +892,30 @@ void save_darkforces(std::string_view save_path, int save_slot)
 	const bool ok = TFE_SaveSystem::saveGame(path.c_str(), description.c_str());
 	if (wasPaused) { s_curGame->pauseGame(true); }
 	fmt::print("[DarkForces] save '{}' {}\n", path, ok ? "ok" : "FAILED");
+}
+
+bool darkforces_save_state(std::string_view path)
+{
+	TFE_Memory::DfAllocScope allocScope;
+	if (!s_initialized || !s_curGame || path.empty() || !s_curGame->canSave()) { return false; }
+	const std::string file(path);
+	const bool wasPaused = s_paused;
+	if (wasPaused) { s_curGame->pauseGame(false); }
+	progress("save");
+	const bool ok = TFE_SaveSystem::saveGame(file.c_str(), "Saved game");
+	if (wasPaused) { s_curGame->pauseGame(true); }
+	fmt::print("[DarkForces] save '{}' {}\n", file, ok ? "ok" : "FAILED");
+	return ok;
+}
+
+bool darkforces_load_state(std::string_view path)
+{
+	TFE_Memory::DfAllocScope allocScope;
+	if (!s_initialized || !s_curGame || path.empty()) { return false; }
+	// (done on the next run_darkforces_rom() call)
+	const std::string file(path);
+	TFE_SaveSystem::postLoadRequest(file.c_str());
+	return true;
 }
 
 std::span<uint8_t> get_darkforces_video_buffer()

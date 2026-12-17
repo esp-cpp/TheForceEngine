@@ -9,6 +9,87 @@
 #include <esp_heap_caps.h>
 #include <sdkconfig.h>
 
+#if defined(EMU_SDK_CORE_BUILD)
+// An emulator-SDK core: the engine's threads are the SDK's tasks (suspend /
+// resume / join), the stacks where the firmware build has them.
+#include "emu/sdk.hpp"
+
+#if CONFIG_IDF_TARGET_ESP32P4
+#define TFE_THREAD_STACK_KIND emu::sdk::memory::Kind::Psram
+#else
+#define TFE_THREAD_STACK_KIND emu::sdk::memory::Kind::Internal
+#endif
+
+class ThreadEsp : public Thread
+{
+public:
+	ThreadEsp(const char* name, ThreadFunc func, void* userData) : Thread(name, func, userData) {}
+	virtual ~ThreadEsp() { ThreadEsp::waitOnExit(); }
+
+	virtual bool run()
+	{
+		if (m_isRunning) { return true; }
+		reap(); // a previous run that finished on its own
+		m_isRunning = true;
+		// (core 1, alongside the audio task; FreeRTOS priority 8 as the firmware
+		// build has it: the SDK's priorities are relative to the caller's)
+		const int32_t priority = 8 - int32_t(uxTaskPriorityGet(nullptr));
+		m_task = emu::sdk::task::start(m_name, threadEntry, this, 8 * 1024, priority, 1, TFE_THREAD_STACK_KIND);
+		if (!m_task)
+		{
+			m_isRunning = false;
+			TFE_System::logWrite(LOG_ERROR, "Thread", "Cannot create thread '%s'.", m_name);
+			return false;
+		}
+		return true;
+	}
+	virtual void pause()
+	{
+		if (m_task && m_isRunning && !m_isPaused)
+		{
+			emu::sdk::task::suspend(m_task);
+			m_isPaused = true;
+		}
+	}
+	virtual void resume()
+	{
+		if (m_task && m_isRunning && m_isPaused)
+		{
+			emu::sdk::task::resume(m_task);
+			m_isPaused = false;
+		}
+	}
+	virtual void waitOnExit()
+	{
+		if (m_task && m_isRunning && m_isPaused) { resume(); }
+		reap();
+		m_isRunning = false;
+	}
+
+protected:
+	static void threadEntry(void* arg)
+	{
+		ThreadEsp* thread = (ThreadEsp*)arg;
+		{
+			// Engine threads allocate from the 4MB ROM block like the game task.
+			TFE_Memory::DfAllocScope allocScope;
+			thread->m_func(thread->m_userData);
+		}
+		thread->m_isRunning = false;
+	}
+	void reap()
+	{
+		if (m_task)
+		{
+			emu::sdk::task::join(m_task);
+			m_task = nullptr;
+		}
+	}
+
+	emu::sdk::task::Task* m_task = nullptr;
+};
+
+#else
 // Where the engine threads' stacks live. On the ESP32-P4 (the Tab5) in PSRAM:
 // its internal heap also hands out the LP SRAM once the HP SRAM is fragmented
 // (CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP), and a stack there runs code
@@ -128,6 +209,8 @@ void ThreadEsp::waitOnExit(void)
 	reap();
 	m_isRunning = false;
 }
+
+#endif // EMU_SDK_CORE_BUILD
 
 //factory
 Thread* Thread::create(const char* name, ThreadFunc func, void* userData)

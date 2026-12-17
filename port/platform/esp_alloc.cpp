@@ -23,6 +23,9 @@
 //    any allocation that is still live so it can be released at shutdown.
 #include "esp_platform.h"
 #include "pool_allocator.h"
+#if defined(EMU_SDK_CORE_BUILD)
+#include "emu/sdk.hpp"
+#endif
 
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
@@ -33,8 +36,66 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(EMU_SDK_CORE_BUILD)
+// An emulator-SDK core: every allocation in it is Dark Forces', so malloc &
+// co. are the core's own (at the end of this file; the firmware's are then
+// not imported, and libstdc++'s new / delete come here too) instead of the
+// renamed df_* calls and the firmware-wide --wrap. Outside a session, or
+// when the block is full, an allocation comes from the heap with a header
+// that keeps its size (realloc copies it); a pointer the firmware's own
+// code allocated (rare: a C library call that hands memory back) is freed
+// with heap_caps_free.
+#include <atomic>
+namespace
+{
+	struct HeapHeader
+	{
+		uint32_t magic;
+		uint32_t size;
+	};
+	constexpr uint32_t HEAP_MAGIC = 0xDF4EA900;
+	void* heapAlloc(size_t size)
+	{
+		HeapHeader* h = (HeapHeader*)heap_caps_malloc_prefer(size + sizeof(HeapHeader), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+		                                                     MALLOC_CAP_DEFAULT);
+		if (!h) { return nullptr; }
+		h->magic = HEAP_MAGIC;
+		h->size = (uint32_t)size;
+		return h + 1;
+	}
+	HeapHeader* heapHeader(void* ptr)
+	{
+		HeapHeader* h = ((HeapHeader*)ptr) - 1;
+		return h->magic == HEAP_MAGIC ? h : nullptr;
+	}
+}
+extern "C" void __real_free(void* ptr)
+{
+	if (HeapHeader* h = heapHeader(ptr))
+	{
+		h->magic = 0;
+		heap_caps_free(h);
+	}
+	else
+	{
+		heap_caps_free(ptr);
+	}
+}
+extern "C" void* __real_realloc(void* ptr, size_t size)
+{
+	HeapHeader* h = heapHeader(ptr);
+	if (!h) { emu::sdk::host::panic("Dark Forces: realloc of memory the firmware allocated"); }
+	if (size <= h->size) { return ptr; }
+	void* mem = heapAlloc(size);
+	if (!mem) { return nullptr; }
+	memcpy(mem, ptr, h->size);
+	__real_free(ptr);
+	return mem;
+}
+#else
 extern "C" void __real_free(void* ptr);
 extern "C" void* __real_realloc(void* ptr, size_t size);
+#endif
 
 namespace
 {
@@ -59,7 +120,13 @@ namespace
 	size_t s_overflowBytes = 0;
 	size_t s_staleFrees = 0;
 
+#if defined(EMU_SDK_CORE_BUILD)
+	// (a core has no thread-local variables; and only Dark Forces allocates in
+	// it, so one count for every task does)
+	std::atomic<int> t_scope{0};
+#else
 	thread_local int t_scope = 0;
+#endif
 
 	inline uint32_t sessionMagic() { return HEADER_MAGIC ^ s_generation; }
 
@@ -134,7 +201,11 @@ namespace
 		// internal RAM first at any size on the S3 and the P4. (This also serves the
 		// std::string / std::map template copies the rest of the firmware ends up
 		// linking from this library: their operator new is renamed to df_new too.)
+#if defined(EMU_SDK_CORE_BUILD)
+		return heapAlloc(size ? size : 1);
+#else
 		return heap_caps_malloc_prefer(size ? size : 1, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+#endif
 	}
 
 	void dfFree(void* ptr)
@@ -463,3 +534,33 @@ extern "C"
 		return __real_realloc(ptr, size);
 	}
 }
+
+#if defined(EMU_SDK_CORE_BUILD)
+// The core's own malloc & co. (see the top of this file)
+extern "C"
+{
+	__attribute__((noinline)) void* malloc(size_t size)
+	{
+		return dfAlloc(size, (uintptr_t)__builtin_return_address(0));
+	}
+	__attribute__((noinline)) void* calloc(size_t count, size_t size)
+	{
+		if (size && count > SIZE_MAX / size) { return nullptr; }
+		void* mem = dfAlloc(count * size, (uintptr_t)__builtin_return_address(0));
+		if (mem) { memset(mem, 0, count * size); }
+		return mem;
+	}
+	__attribute__((noinline)) void* realloc(void* ptr, size_t size)
+	{
+		return dfRealloc(ptr, size, (uintptr_t)__builtin_return_address(0));
+	}
+	void free(void* ptr) { dfFree(ptr); }
+	__attribute__((noinline)) char* strdup(const char* str)
+	{
+		const size_t size = strlen(str) + 1;
+		char* mem = (char*)dfAlloc(size, (uintptr_t)__builtin_return_address(0));
+		if (mem) { memcpy(mem, str, size); }
+		return mem;
+	}
+}
+#endif
